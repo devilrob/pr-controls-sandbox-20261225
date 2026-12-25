@@ -1,29 +1,49 @@
 name: gate
-# Runs the version on main, never the version in the pull request. It checks out no code from the pull request.
+# Runs the version on main and checks out no code from the pull request. A comment by the Owner or the reviewer starts it.
 on:
-  pull_request_target: {types: [opened, synchronize, reopened, edited]}
   issue_comment: {types: [created, edited, deleted]}
 permissions: {pull-requests: read, issues: read, statuses: write, contents: read}
+concurrency: {group: "gate-${{ github.event.issue.number }}", cancel-in-progress: false}
 jobs:
   gate:
-    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    if: github.event.issue.pull_request
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
       R: ${{ github.repository }}
       OWNER_ID: ${{ github.repository_owner_id }}
-      N: ${{ github.event.pull_request.number || github.event.issue.number }}
+      REVIEWER_ID: "199175422"
+      N: ${{ github.event.issue.number }}
     steps:
       - run: |
           set -euo pipefail
-          sha=$(gh api "repos/$R/pulls/$N" --jq .head.sha)
-          # Only comments by the Owner's account, never edited afterwards. The last one counts.
-          line=$(gh api --paginate "repos/$R/issues/$N/comments" --jq ".[]|select(.user.id==$OWNER_ID and .created_at==.updated_at)|.body" | grep -E '^/authorize T-[0-9]+ paths=[A-Za-z0-9_./*,-]+$' | tail -1 || true)
-          state=success; msg=ok
-          if [ -z "$line" ]; then state=failure; msg='no valid Owner authorization'; else
-            paths=${line#*paths=}
-            while read -r f; do ok=no; IFS=, ; for p in $paths; do case "$f" in $p) ok=yes;; esac; done; unset IFS
-              [ $ok = yes ] || { state=failure; msg="outside the authorized paths: $f"; }
-            done < <(gh api --paginate "repos/$R/pulls/$N/files" --jq '.[]|.filename,(.previous_filename//empty)')
-          fi
-          echo "$state $msg"; gh api "repos/$R/statuses/$sha" -f state=$state -f context=owner-scope -f description="${msg:0:130}" --silent
+          pr=$(gh api "repos/$R/pulls/$N"); sha=$(jq -r .head.sha <<<"$pr"); total=$(jq -r .changed_files <<<"$pr")
+          post(){ echo "$1: $2 ${3:0:130}"; gh api "repos/$R/statuses/$sha" -f state="$2" -f context="$1" -f description="${3:0:130}" --silent; }
+          # Closed until proven otherwise: any later error leaves both checks failed.
+          post owner-scope failure 'being checked'; post independent-review failure 'being checked'
+          gh api --paginate --slurp "repos/$R/issues/$N/comments" > c.json; gh api --paginate --slurp "repos/$R/pulls/$N/files" > f.json
+          python3 - "$sha" "$total" > out <<'P'
+          import json,os,re,sys
+          from fnmatch import fnmatchcase
+          sha,total=sys.argv[1],int(sys.argv[2])
+          C=[c for p in json.load(open('c.json')) for c in p]; F=[f for p in json.load(open('f.json')) for f in p]
+          own=int(os.environ['OWNER_ID']); rev=int(os.environ['REVIEWER_ID'])
+          a=[m for c in C if c['user']['id']==own and c['created_at']==c['updated_at'] for m in [re.fullmatch(r'/authorize T-\d+ paths=([\w./*,-]+)\s*',c['body'],re.A)] if m]
+          def scope():
+              if not a: return 'failure','no valid Owner authorization'
+              if len(F)!=total or total>=3000: return 'failure','the complete file list could not be read'
+              names=[n for f in F for n in (f['filename'],f.get('previous_filename')) if n]
+              out=[n for n in names if not any(fnmatchcase(n,p) for p in a[-1][1].split(','))]
+              return ('failure','outside the authorized paths: '+ascii(out[0])) if out else ('success','ok')
+          def review():
+              for c in reversed(C):
+                  m=c['user']['id']==rev and re.search(r'<!-- codex-review-state:v1 (\{.*?\}) -->',c['body'])
+                  if m:
+                      r=json.loads(m[1])['code_review']
+                      if r['commit_sha']!=sha: return 'failure','the review is for another commit'
+                      if r['status']!='completed': return 'failure','review not finished'
+                      return ('failure','unresolved findings') if r['has_unresolved_findings'] else ('success','reviewed '+sha[:10])
+              return 'failure','no review by the reviewer identity'
+          for n,(s,d) in (('owner-scope',scope()),('independent-review',review())): print(n,s,d,sep='\t')
+          P
+          while IFS=$'\t' read -r n s d; do post "$n" "$s" "$d"; done < out
