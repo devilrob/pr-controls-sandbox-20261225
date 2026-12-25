@@ -1,0 +1,29 @@
+name: gate
+# Runs the version on main, never the version in the pull request. It checks out no code from the pull request.
+on:
+  pull_request_target: {types: [opened, synchronize, reopened, edited]}
+  issue_comment: {types: [created, edited, deleted]}
+permissions: {pull-requests: read, issues: read, statuses: write, contents: read}
+jobs:
+  gate:
+    if: github.event_name == 'pull_request_target' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      R: ${{ github.repository }}
+      OWNER_ID: ${{ github.repository_owner_id }}
+      N: ${{ github.event.pull_request.number || github.event.issue.number }}
+    steps:
+      - run: |
+          set -euo pipefail
+          sha=$(gh api "repos/$R/pulls/$N" --jq .head.sha)
+          # Only comments by the Owner's account, never edited afterwards. The last one counts.
+          line=$(gh api --paginate "repos/$R/issues/$N/comments" --jq ".[]|select(.user.id==$OWNER_ID and .created_at==.updated_at)|.body" | grep -E '^/authorize T-[0-9]+ paths=[A-Za-z0-9_./*,-]+$' | tail -1 || true)
+          state=success; msg=ok
+          if [ -z "$line" ]; then state=failure; msg='no valid Owner authorization'; else
+            paths=${line#*paths=}
+            while read -r f; do ok=no; IFS=, ; for p in $paths; do case "$f" in $p) ok=yes;; esac; done; unset IFS
+              [ $ok = yes ] || { state=failure; msg="outside the authorized paths: $f"; }
+            done < <(gh api --paginate "repos/$R/pulls/$N/files" --jq '.[]|.filename,(.previous_filename//empty)')
+          fi
+          echo "$state $msg"; gh api "repos/$R/statuses/$sha" -f state=$state -f context=owner-scope -f description="${msg:0:130}" --silent
