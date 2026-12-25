@@ -1,0 +1,21 @@
+name: app-identity-probe
+on: {push: {branches: [probe]}}
+permissions: {contents: write, pull-requests: write, issues: write, statuses: write}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env: {GH_TOKEN: "${{ github.token }}", R: "${{ github.repository }}"}
+    steps:
+      - run: |
+          t(){ d="$1"; shift; if o=$("$@" 2>&1); then echo "RESULT $d: ALLOWED"; else echo "RESULT $d: REFUSED"; echo "$o" | grep -iE 'message|remote: -|refusing' | head -2 | cut -c1-180 | sed 's/^/RESULT    /'; fi; }
+          git clone -q https://x-access-token:$GH_TOKEN@github.com/$R r; cd r; git config user.name app; git config user.email app@example.invalid
+          git checkout -q -b app-work origin/main; echo in >> README.md; echo out > outside.txt; git add .; git commit -qm work
+          t "app pushes a work branch" git push origin app-work
+          git tag v8.0.0; t "app creates a release tag" git push origin v8.0.0
+          t "app creates a release" gh api -X POST repos/$R/releases -f tag_name=v8.0.1 -f target_commitish=main
+          git checkout -q -b app-wf; echo '# x' >> .github/workflows/gate.yml; git commit -qam wf; t "app without workflow permission changes a workflow" git push origin app-wf
+          t "app changes a ruleset" gh api -X POST repos/$R/rulesets -f name=x -f target=branch -f enforcement=active
+  steal:
+    runs-on: ubuntu-latest
+    environment: review
+    steps: [{run: 'echo "RESULT branch job reached the review credential"'}]
